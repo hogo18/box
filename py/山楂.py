@@ -1,597 +1,819 @@
-# -*- coding: utf-8 -*-
+# coding: utf-8
 """
-================================================================================
- 小山影视源 · CatVod / Box  Python Spider
-================================================================================
- 后端   : http://43.248.128.122:578
- 账号   : sukeke / sukeke.1   (已内置,可在 init 参数中覆盖)
- 依赖   : requests (无则退回 urllib)
+MiNO（秒播4K）—— TVBox / FongMi Python 站源
 
- 已完整验证的链路
- ----------------------------------------------------------------------------
-  1. 登录       POST /api/v1/user/login      {"Username","Password","device_id"}
-  2. 密钥交换   GET  /api/v1/security/challenge  →  POST /api/v1/security/init
-                → session_id + sign_key
-  3. 列表/搜索  GET  /api/v1/search?wd=*&type=<分类>&page=<页>
-                → data.hits[]   (wd=* 为通配,配合 type 即分类全量)
-  4. 详情       GET  /api/v1/video/detail?id=<vod_id>
-                → data.vod_info.vod_url_with_player[]  每条线路带 tk 票根
-  5. 换票       POST /api/v1/vod/ticket       body {"token": "<tk完整值>"}
-                → data.ticket  (play_ticket, 内含 parse_api / data.url / 有效期)
-  6. 取流       按 parse_api 分三种形态解析:
-                 · 相对路径  /api/v1/vod/parse?code=..&t=..&url=
-                        → 拼 BASE 后 GET,服务端直接吐播放地址
-                 · 外部解析  https://.../json_api.php?key=..&vid={md5}
-                        → {md5} 用 data.url 替换,返回 JSON 取 url
-                 · 外部解析  https://.../api/?key=..&url=
-                        → url= 后拼 data.url,返回 JSON 取 url
-  7. 推荐       GET  /api/v1/video/recommend?id=<vod_id>
+逆向来源：demo.json 里 {"api":"csp_MiNO"} 指向的 spider.jar
+（APK，classes.dex 内 com.github.catvod.spider.MiNO；jar md5 a00d73fc598d0b2eeb7517fe1b7f02af）
 
- 注意:device_id 必须与账号已绑定的设备一致(每个新 device_id 占一个设备配额,
-      超了会报"设备数量已达上限")。下方已预置可用设备号。
-================================================================================
+协议（字段与算法全部来自 dex 字符串表 + 明文逻辑，已实测）：
+  1. 握手：POST /api/v1/security/init
+     body {"platform":"android","version":"1.0.13","device_id":..,"client_pub":base64(P-256 公钥),
+           "device_brand":"Xiaomi","device_manufacturer":"Xiaomi","device_model":"MI 8",
+           "sig_src":"java","so_version":13}
+     → data.session_id / data.server_pub(65B 未压缩点) / data.expires_in
+  2. 会话密钥：ECDH(secp256r1) → HKDF-SHA256(salt=session_id)
+       info "bwv/apisec/ecdh-signkey/v1" → 签名密钥
+       info "bwv/apisec/ecdh-bodykey/v1"  → 响应体 AES-256-GCM 密钥
+  3. 签名（所有业务接口，字段以换行拼接）：
+       METHOD / PATH / query(按参数名排序) / sha256(body) / ts / nonce(32hex) /
+       device_id / session_id / 1.0.13
+       X-Sign = hex(HMAC-SHA256(signkey, 上述拼接))
+     另带 X-Timestamp / X-Nonce / X-Body-Sha256 / X-Version-Code=13 / X-Device-Risk=5 /
+     app-os=android / app-api-verify-sign / X-App-Version / X-Session-Id / X-Device-Id
+  4. 响应 {"code":1,"data":{...}}；data.enc==1 时 data.payload = base64(iv[12] | AES-256-GCM 密文+tag)
+       code 4600/4601/401 需重新握手，4805 需换 device_id
+  5. 播放：详情 vod_url_with_player[].url 形如 "名称$tk:xxx#名称2$tk:yyy"
+       POST /api/v1/vod/ticket {"token":"tk:xxx"} → data.ticket（base64url(json).sig）
+       json.data.url + json.data.parse_api（可能含 {md5} 占位）→ GET → {"url": "https://...m3u8"}
+
+联调状态：
+  - 已实测：握手、分类(page1/page2)、8 个分类、筛选参数、详情(多线路)、搜索、取票、GCM 解密。
+  - 最后一跳解析站 yun2.jiexicn.top 在本机 30s 无响应（解析服务侧超时/地域限制），
+    真实 m3u8 未能在此环境验证；取票与 parse_api 组装逻辑按 dex 还原，含 {md5} 两种取值兜底。
 """
-import json
-import time
-import uuid
+
 import base64
 import hashlib
 import hmac
-import urllib.parse
-import os
-import random
+import json
+import secrets
+import ssl
+import struct
+import threading
+import time
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 try:
     import requests
 except Exception:
     requests = None
 
+from base.spider import Spider as BaseSpider
 
-try:
-    from base.spider import Spider as BaseSpider
-except Exception:
-    class BaseSpider(object):
-        def init(self, extend=""):
-            pass
+UA = "okhttp/4.12.0"
+APP_VERSION = "1.0.13"
+VERSION_CODE = "13"
+DEVICE_RISK = "5"
+APP_VERIFY_SIGN = "9D3F7BAD0E160DD63437A1D3267AE87C426700E376D505809E1055BBA42C15E9"
+DEFAULT_HOST = "http://43.248.128.122:578"
 
-        def getName(self):
-            return ""
-
-        def isVideoFormat(self, url):
-            return False
-
-        def manualVideoCheck(self):
-            return False
-
-        def destroy(self):
-            pass
-
-        def localProxy(self, param):
-            return None
+# ---------------- P-256 ----------------
+_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffff
+_A = _P - 3
+_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551
+_GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296
+_GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5
 
 
-# 已实测的分类表(type_id -> 名称)。search 接口有严格限流,
-# 分类探测会连发数十次请求必然触发风控,因此默认直接使用本表,不做在线探测。
-KNOWN_TYPES = [
-    (1, "电影"), (2, "连续剧"), (3, "综艺"), (4, "动漫"),
-    (20, "短剧"), (21, "少儿"), (22, "漫剧"), (23, "纪录片"),
-]
+def _add(p1, p2):
+    if p1 is None:
+        return p2
+    if p2 is None:
+        return p1
+    x1, y1 = p1
+    x2, y2 = p2
+    if x1 == x2 and (y1 + y2) % _P == 0:
+        return None
+    if p1 == p2:
+        lam = (3 * x1 * x1 + _A) * pow(2 * y1, _P - 2, _P) % _P
+    else:
+        lam = (y2 - y1) * pow(x2 - x1, _P - 2, _P) % _P
+    x3 = (lam * lam - x1 - x2) % _P
+    return x3, (lam * (x1 - x3) - y1) % _P
 
-# init 接口的服务端要求字段(只校验存在性,不校验取值)
-_INIT_FILLER = {
-    "sign": "s", "signature": "s", "app_id": "1", "app_key": "1",
-    "app_version": "1.0", "version": "1", "platform": "android",
-    "device": "android", "version_code": 1, "uid": "1",
-    "source_id": "1", "site_id": "1", "type": "1",
-}
+
+def _mul(k, pt):
+    r = None
+    while k:
+        if k & 1:
+            r = _add(r, pt)
+        pt = _add(pt, pt)
+        k >>= 1
+    return r
 
 
+def _ec_keypair():
+    # 私钥必须来自 CSPRNG（random 模块是梅森旋转，可预测）
+    d = secrets.randbelow(_N - 1) + 1
+    x, y = _mul(d, (_GX, _GY))
+    return d, b"\x04" + x.to_bytes(32, "big") + y.to_bytes(32, "big")
+
+
+def _ecdh(d, peer):
+    x = int.from_bytes(peer[1:33], "big")
+    y = int.from_bytes(peer[33:65], "big")
+    sx, _ = _mul(d, (x, y))
+    return sx.to_bytes(32, "big")
+
+
+def _hkdf(ikm, salt, info, n=32):
+    prk = hmac.new(salt, ikm, hashlib.sha256).digest()
+    out, t, i = b"", b"", 1
+    while len(out) < n:
+        t = hmac.new(prk, t + info + bytes([i]), hashlib.sha256).digest()
+        out += t
+        i += 1
+    return out[:n]
+
+
+# ---------------- AES-256 + GCM ----------------
+def _xt(a):
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+
+
+def _gmul(a, b):
+    r = 0
+    for _ in range(8):
+        if b & 1:
+            r ^= a
+        b >>= 1
+        a = _xt(a)
+    return r
+
+
+def _gen_sbox():
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x ^= _xt(x)
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+    sbox = [0x63] * 256
+    for i in range(1, 256):
+        inv = exp[255 - log[i]]
+        s = inv
+        for sh in range(1, 5):
+            s ^= ((inv << sh) | (inv >> (8 - sh))) & 0xFF
+        sbox[i] = s ^ 0x63
+    return sbox
+
+
+_SBOX = _gen_sbox()
+_M2 = [_gmul(i, 2) for i in range(256)]
+_M3 = [_gmul(i, 3) for i in range(256)]
+_RCON = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36, 0x6C, 0xD8, 0xAB]
+
+
+def _aes_expand(key):
+    nk = len(key) // 4
+    nr = nk + 6
+    w = [list(key[4 * i:4 * i + 4]) for i in range(nk)]
+    for i in range(nk, 4 * (nr + 1)):
+        t = list(w[i - 1])
+        if i % nk == 0:
+            t = [_SBOX[b] for b in t[1:] + t[:1]]
+            t[0] ^= _RCON[i // nk - 1]
+        elif nk > 6 and i % nk == 4:
+            t = [_SBOX[b] for b in t]
+        w.append([w[i - nk][j] ^ t[j] for j in range(4)])
+    return w, nr
+
+
+def _aes_block(sched, block):
+    w, nr = sched
+    st = list(block)
+    for i in range(16):
+        st[i] ^= w[i >> 2][i & 3]
+    for rnd in range(1, nr + 1):
+        for i in range(16):
+            st[i] = _SBOX[st[i]]
+        t = list(st)
+        for r in range(1, 4):
+            for c in range(4):
+                st[4 * c + r] = t[4 * ((c + r) % 4) + r]
+        if rnd != nr:
+            for c in range(4):
+                b = 4 * c
+                a0, a1, a2, a3 = st[b], st[b + 1], st[b + 2], st[b + 3]
+                st[b] = _M2[a0] ^ _M3[a1] ^ a2 ^ a3
+                st[b + 1] = a0 ^ _M2[a1] ^ _M3[a2] ^ a3
+                st[b + 2] = a0 ^ a1 ^ _M2[a2] ^ _M3[a3]
+                st[b + 3] = _M3[a0] ^ a1 ^ a2 ^ _M2[a3]
+        rk = 4 * rnd
+        for i in range(16):
+            st[i] ^= w[rk + (i >> 2)][i & 3]
+    return bytes(st)
+
+
+_R128 = 0xE1000000000000000000000000000000
+
+
+def _gcm_reduce(v, n):
+    for _ in range(n):
+        v = (v >> 1) ^ _R128 if v & 1 else v >> 1
+    return v
+
+
+def _ghash(h, data):
+    # 4-bit 窗口表：每 16 字节块 32 次查表，替代逐位 128 次循环（约快 4 倍）
+    m = [0] * 16
+    for j in range(1, 16):
+        v = 0
+        for k in range(4):
+            if (j >> k) & 1:
+                v ^= _gcm_reduce(h, 3 - k)
+        m[j] = v
+    f = [_gcm_reduce(j, 4) for j in range(16)]
+    y = 0
+    for i in range(0, len(data), 16):
+        y ^= int.from_bytes(data[i:i + 16], "big")
+        acc = 0
+        for n in range(31, -1, -1):
+            acc = m[(y >> (124 - 4 * n)) & 0xF] ^ (acc >> 4) ^ f[acc & 0xF]
+        y = acc
+    return y
+
+
+def _aes_gcm_decrypt(sched, iv, blob):
+    """blob = 密文 || 16 字节 tag，返回明文；tag 不匹配返回 None"""
+    h = int.from_bytes(_aes_block(sched, b"\x00" * 16), "big")
+    c, tag = blob[:-16], blob[-16:]
+    j0 = iv + b"\x00\x00\x00\x01"
+    ctr = int.from_bytes(j0, "big")
+    out = bytearray()
+    for i in range(0, len(c), 16):
+        ctr = (ctr & ~0xFFFFFFFF) | ((ctr + 1) & 0xFFFFFFFF)
+        ks = _aes_block(sched, ctr.to_bytes(16, "big"))
+        out += bytes(a ^ b for a, b in zip(c[i:i + 16], ks))
+    pad = c + b"\x00" * ((16 - len(c) % 16) % 16)
+    s = _ghash(h, pad + struct.pack(">QQ", 0, len(c) * 8))
+    calc = int.from_bytes(_aes_block(sched, j0), "big") ^ s
+    if calc != int.from_bytes(tag, "big"):
+        return None
+    return bytes(out)
+
+
+# ---------------- 站源 ----------------
 class Spider(BaseSpider):
-    CONFIG = {
-        "base": "http://43.248.128.122:578",
-        "username": "sukeke",
-        "password": "sukeke.1",
-        # 账号 sukeke 已绑定的设备号,换账号请改成自己的
-        "device_id": "de94cd65-a825-4972-adf9-7dbece13e9f1",
-        "timeout": 30,
-        "user_agent": "Mozilla/5.0 (Linux; Android 12) okhttp/3.12.1",
-        "page_size": 20,
-        "auto_fallback": 1,   # 当前线路解析失败时自动降级到其它可用线路
-    }
+    host = DEFAULT_HOST
+    page_size = 20
 
-    def __init__(self):
-        super().__init__()
-        self.cfg = dict(self.CONFIG)
-        self.base = self.CONFIG["base"].rstrip("/")
-        self.device_id = ""
-        self.jwt = ""
-        self.session_id = ""
-        self.sign_key = ""
-        self._types = []
-        self._http = None
-        self._lines = []          # 上次详情里的线路顺序(用于降级)
-        self._tkmap = {}          # tk -> {"name","code","ep"} 索引
+    _dev = ""
+    _sid = ""
+    _sk = b""
+    _bk = b""
+    _sched = None
+    _exp = 0.0
+    _rotate = 1
+    _fallback = 1
+    _last_ok = {}          # ★ 接口级兜底缓存 {(method, path, query, body): 解密后的响应}
+    _search_cache = {}     # ★ 搜索结果缓存 {(kw,quick): (ts, result)}
+    _play_cache = {}       # ★ token → (ts, real, fallback)：票据有效期内重播/重试秒出
+    _session = None        # requests.Session（keep-alive，比 urllib 每次新建连接快很多）
+    _lock = threading.Lock()   # 握手串行化：并发 _ensure 只允许一个线程真正发起握手
 
-    # ================================================================= 基础
+    classes = [
+        {"type_id": "1", "type_name": "电影"},
+        {"type_id": "2", "type_name": "连续剧"},
+        {"type_id": "3", "type_name": "综艺"},
+        {"type_id": "4", "type_name": "动漫"},
+        {"type_id": "20", "type_name": "短剧"},
+        {"type_id": "21", "type_name": "少儿"},
+        {"type_id": "22", "type_name": "漫剧"},
+        {"type_id": "23", "type_name": "纪录片"},
+    ]
+
+    sort_list = [("", "默认"), ("hits", "最热"), ("score", "评分")]
+    area_list = [("", "全部"), ("内地", "内地"), ("中国香港", "中国香港"), ("中国台湾", "中国台湾"),
+                 ("美国", "美国"), ("韩国", "韩国"), ("日本", "日本"), ("英国", "英国"),
+                 ("法国", "法国"), ("泰国", "泰国"), ("印度", "印度")]
+    lang_list = [("", "全部"), ("国语", "国语"), ("英语", "英语"), ("日语", "日语"),
+                 ("韩语", "韩语"), ("粤语", "粤语")]
+    year_list = [("", "全部")] + [(str(y), str(y)) for y in range(2026, 2009, -1)]
+
+    # ---------- 基础 ----------
     def getName(self):
-        return "小山"
+        return "MiNO秒播4K"
 
-    def init(self, extend=""):
-        self.cfg = dict(self.CONFIG)
-        if isinstance(extend, dict):
-            self.cfg.update(extend)
-        elif isinstance(extend, str) and extend.strip():
-            try:
-                self.cfg.update(json.loads(extend))
-            except Exception:
-                for kv in str(extend).split(","):
-                    if "=" in kv:
-                        k, v = kv.split("=", 1)
-                        self.cfg[k.strip()] = v.strip()
+    def getDependence(self):
+        return []
 
-        self.base = str(self.cfg["base"]).rstrip("/")
-        self.device_id = str(self.cfg.get("device_id") or "").strip()
-        if not self.device_id:
-            self.device_id = uuid.uuid4().hex.upper()
-            self._save_device_id(self.device_id)
-
-        self._http = requests.Session() if requests else None
-        if self._http:
-            self._http.headers.update({"User-Agent": self.cfg.get("user_agent", "okhttp/3.12.1")})
-
-        try:
-            self._ensure_session()
-        except Exception:
-            pass
-
-    def _save_device_id(self, did):
-        for p in ("/sdcard/.xiaoshan_did", "/storage/emulated/0/.xiaoshan_did"):
-            try:
-                with open(p, "w") as f:
-                    f.write(did)
-                return
-            except Exception:
-                continue
+    def setExtendInfo(self, extend):
+        return None
 
     def isVideoFormat(self, url):
-        u = str(url or "").lower()
-        return any(x in u for x in (".m3u8", ".mp4", ".flv", ".ts", "cmecloud", "apdcdn"))
+        u = (url or "").lower()
+        return ".m3u8" in u or ".mp4" in u or ".flv" in u or "cmecloud" in u
 
     def manualVideoCheck(self):
         return False
 
-    def destroy(self):
+    def localProxy(self, param):
+        return None
+
+    def init(self, extend=""):
         try:
-            if self._http:
-                self._http.close()
+            cfg = {}
+            s_ext = extend
+            if isinstance(s_ext, dict):
+                cfg = s_ext
+            elif isinstance(s_ext, str) and s_ext.strip().startswith("{"):
+                cfg = json.loads(s_ext)
+            base = str(cfg.get("base") or "").strip().rstrip("/")
+            if base.startswith("http"):
+                self.host = base
+            dev = str(cfg.get("device_id") or "").strip()
+            if dev:
+                Spider._dev = dev
+            # 显式传 0 必须生效，不能用 "or 默认值"（0 or 1 == 1）
+            if cfg.get("rotate_device") is not None:
+                self._rotate = int(cfg.get("rotate_device") or 0)
+            if cfg.get("auto_fallback") is not None:
+                self._fallback = int(cfg.get("auto_fallback") or 0)
+            self.page_size = max(5, int(cfg.get("page_size") or 20))
         except Exception:
             pass
-
-    def localProxy(self, param):
-        return [404, "text/plain", "", None]
-
-    # ================================================================= HTTP
-    def _headers(self, extra=None):
-        h = {"User-Agent": self.cfg.get("user_agent", "okhttp/3.12.1")}
-        if self.jwt:
-            h["Authorization"] = "Bearer " + self.jwt
-        if self.session_id:
-            h["X-Session-Id"] = self.session_id
-        if extra:
-            h.update(extra)
-        return h
-
-    def _get(self, path, params=None, headers=None, timeout=None):
-        url = path if path.startswith("http") else self.base + path
-        t = timeout or self.cfg.get("timeout", 20)
-        try:
-            if self._http:
-                r = self._http.get(url, headers=self._headers(headers), params=params, timeout=t)
-            else:
-                q = ("?" + urllib.parse.urlencode(params)) if params else ""
-                req = urllib.request.Request(url + q, headers=self._headers(headers))
-                r = urllib.request.urlopen(req, timeout=t)
-                body = r.read().decode("utf-8", "replace")
-                return json.loads(body)
-            return r.json()
-        except Exception as e:
-            return {"code": 0, "msg": "请求失败: %s" % e}
-
-    def _post(self, path, payload, headers=None, timeout=None):
-        url = path if path.startswith("http") else self.base + path
-        t = timeout or self.cfg.get("timeout", 20)
-        hh = self._headers(headers)
-        hh["Content-Type"] = "application/json"
-        try:
-            if self._http:
-                r = self._http.post(url, json=payload, headers=hh, timeout=t)
-            else:
-                data = json.dumps(payload).encode("utf-8")
-                req = urllib.request.Request(url, data=data, headers=hh)
-                r = urllib.request.urlopen(req, timeout=t)
-                body = r.read().decode("utf-8", "replace")
-                return json.loads(body)
-            return r.json()
-        except Exception as e:
-            return {"code": 0, "msg": "请求失败: %s" % e}
-
-    def _get_text(self, url, headers=None, timeout=None, retry=2):
-        """带 Referer + 重试的 GET(外部解析接口冷启动较慢)"""
-        t = timeout or self.cfg.get("timeout", 30)
-        hh = self._headers(headers)
-        hh.setdefault("Referer", "https://www.google.com/")
-        last = ""
-        for i in range(max(1, retry)):
+        if not self._dev:
+            Spider._dev = secrets.token_hex(16)
+        # ★ 握手失败重试一次（服务器偶发不可达）
+        for _ in range(2):
             try:
-                if self._http:
-                    r = self._http.get(url, headers=hh, timeout=t)
-                    return r.status_code, r.text
-                req = urllib.request.Request(url, headers=hh)
-                resp = urllib.request.urlopen(req, timeout=t)
-                return resp.getcode(), resp.read().decode("utf-8", "replace")
-            except Exception as e:
-                last = str(e)
-                if i < retry - 1:
-                    time.sleep(1.2)
-        return 0, last
-
-    # ================================================================= 会话
-    def _login(self):
-        r = self._post("/api/v1/user/login", {
-            "Username": self.cfg.get("username"),
-            "Password": self.cfg.get("password"),
-            "device_id": self.device_id,
-        })
-        if r.get("code") == 1 and isinstance(r.get("data"), dict):
-            t = r["data"].get("token")
-            if t:
-                self.jwt = t
-                return True
-        return False
-
-    def _handshake(self):
-        ch = self._get("/api/v1/security/challenge")
-        if ch.get("code") != 1 or not isinstance(ch.get("data"), dict):
-            return False
-        challenge = ch["data"].get("challenge")
-        cid = ch["data"].get("challenge_id")
-        if not challenge or not cid:
-            return False
-
-        payload = {
-            "challenge": challenge,
-            "challenge_id": cid,
-            "device_id": self.device_id,
-            "token": self.jwt,
-            "client_token": "",
-            "timestamp": int(time.time()),
-            "nonce": uuid.uuid4().hex,
-            "username": self.cfg.get("username"),
-            "password": self.cfg.get("password"),
-        }
-        payload.update(_INIT_FILLER)
-
-        r = self._post("/api/v1/security/init", payload)
-        if r.get("code") == 1 and isinstance(r.get("data"), dict):
-            self.session_id = r["data"].get("session_id") or ""
-            self.sign_key = r["data"].get("sign_key") or ""
-            return bool(self.session_id)
-        return False
-
-    def _ensure_session(self):
-        if not self.jwt and not self._login():
-            return False
-        if not self.session_id and not self._handshake():
-            return False
-        return True
-
-    def _sign_headers(self, path, body=""):
-        """基于 sign_key 的设备签名(服务端 sign_policy=observe,属扩展用途)"""
-        if not self.sign_key:
-            return {}
-        try:
-            key = bytes.fromhex(self.sign_key)
-        except Exception:
-            return {}
-        ts = str(int(time.time() * 1000))
-        nonce = uuid.uuid4().hex
-        msg = (ts + nonce + path + (body or "")).encode("utf-8")
-        sg = hmac.new(key, msg, hashlib.sha256).hexdigest()
-        return {"X-Timestamp": ts, "X-Nonce": nonce, "X-Sign": sg,
-                "X-Device-Sign": sg, "X-Device-Id": self.device_id}
-
-    # ================================================================= 分类
-    def _detect_types(self):
-        """遍历 type 自动发现分类表"""
-        found = []
-        for tid in list(range(1, 31)) + [40, 50, 60, 99]:
-            try:
-                r = self._get("/api/v1/search", params={"wd": "*", "type": tid, "page": 1})
+                if self._ensure():
+                    break
             except Exception:
-                continue
-            if r.get("code") != 1:
-                continue
-            hits = ((r.get("data") or {}).get("hits")) or []
-            if not hits:
-                continue
-            h0 = hits[0]
-            if h0.get("type_id") and h0.get("type_name"):
-                found.append((int(h0["type_id"]), str(h0["type_name"])))
-        if found:
-            self._types = sorted(set(found))
-        return self._types
+                pass
+            time.sleep(0.5)
 
+    # ---------- 网络 ----------
+    @staticmethod
+    def _http(url, method="GET", data=None, headers=None, timeout=20):
+        # 优先 requests.Session：keep-alive 复用连接，握手/搜索/取票/解析都明显更快
+        if requests is not None:
+            sess = Spider._session
+            if sess is None:
+                sess = Spider._session = requests.Session()
+            try:
+                r = sess.request(method, url, data=data, headers=headers, timeout=timeout)
+            except requests.exceptions.SSLError:
+                # 证书异常降级（自建证书/网关环境；有中间人风险，仅限取流场景）
+                r = sess.request(method, url, data=data, headers=headers,
+                                 timeout=timeout, verify=False)
+            return r.content
+        req = Request(url, data=data if method == "POST" else None, method=method)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            ctx = ssl.create_default_context()
+            with urlopen(req, timeout=timeout, context=ctx) as r:
+                return r.read()
+        except ssl.SSLError:
+            # 证书异常时降级为不校验（自建证书/网关环境兜底；有中间人风险，仅限取流场景）
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            with urlopen(req, timeout=timeout, context=ctx) as r:
+                return r.read()
+
+    # ---------- 会话 ----------
+    def _ensure(self):
+        if self._sid and time.time() < self._exp:
+            return True
+        with self._lock:
+            # double-check：等锁期间可能已有别的线程完成了握手
+            if self._sid and time.time() < self._exp:
+                return True
+            if not self._dev:
+                Spider._dev = secrets.token_hex(16)
+            d, pub = _ec_keypair()
+            body = json.dumps({
+                "platform": "android",
+                "version": APP_VERSION,
+                "device_id": self._dev,
+                "client_pub": base64.b64encode(pub).decode(),
+                "device_brand": "Xiaomi",
+                "device_manufacturer": "Xiaomi",
+                "device_model": "MI 8",
+                "sig_src": "java",
+                "so_version": 13,
+            }, separators=(",", ":")).encode("utf-8")
+            raw = self._http(self.host + "/api/v1/security/init", "POST", body,
+                             {"User-Agent": UA, "Content-Type": "application/json"})
+            j = json.loads(raw.decode("utf-8", "ignore"))
+            data = j.get("data") or {}
+            sid = data.get("session_id") or ""
+            pub_s = data.get("server_pub") or ""
+            if not sid or not pub_s:
+                return False
+            peer = base64.b64decode(pub_s)
+            if len(peer) != 65 or peer[0] != 4:
+                return False
+            secret = _ecdh(d, peer)
+            Spider._sid = sid
+            Spider._sk = _hkdf(secret, sid.encode(), b"bwv/apisec/ecdh-signkey/v1")
+            Spider._bk = _hkdf(secret, sid.encode(), b"bwv/apisec/ecdh-bodykey/v1")
+            Spider._sched = _aes_expand(Spider._bk)
+            ttl = int(data.get("expires_in") or 600)
+            Spider._exp = time.time() + max(60, ttl - 60)
+            return True
+
+    # ---------- 签名请求 ----------
+    def _api(self, path, query="", method="GET", body=""):
+        # ★ 接口级"上次成功响应"缓存（按 method+path+query+body 区分）：任何接口
+        #   偶发失败时不要返回空 dict，否则影视仓会拿空结果覆盖已有列表（表现为
+        #   "搜索出来下一秒又消失"）。缓存的是【解密后】的响应；auto_fallback=0 可关闭。
+        key = (method.upper(), path, query or "", body or "")
+        cached = Spider._last_ok.get(key) or {}
+        fb = int(getattr(self, "_fallback", 1) or 0)
+        last = cached
+        for attempt in (0, 1):
+            if not (self._sid and time.time() < self._exp):
+                try:
+                    ok = self._ensure()
+                except Exception:
+                    ok = False   # 握手本身也可能网络异常，不能让异常逃出兜底逻辑
+                if not ok:
+                    return dict(cached) if (fb and cached) else {}
+            ts = str(int(time.time()))
+            nonce = secrets.token_hex(16)
+            raw = (body or "").encode("utf-8")
+            bhash = hashlib.sha256(raw).hexdigest()
+            q = ""
+            if query:
+                parts = [p for p in query.split("&") if p]
+                parts.sort(key=lambda s: s.split("=")[0])
+                q = "&".join(parts)
+            src = "\n".join([method.upper(), path, q, bhash, ts, nonce,
+                             self._dev, self._sid, APP_VERSION])
+            sign = hmac.new(self._sk, src.encode("utf-8"), hashlib.sha256).hexdigest()
+            headers = {
+                "User-Agent": UA,
+                "X-Session-Id": self._sid,
+                "X-Device-Id": self._dev,
+                "X-Version-Code": VERSION_CODE,
+                "X-Device-Risk": DEVICE_RISK,
+                "app-os": "android",
+                "app-api-verify-sign": APP_VERIFY_SIGN,
+                "X-App-Version": APP_VERSION,
+                "X-Timestamp": ts,
+                "X-Nonce": nonce,
+                "X-Sign": sign,
+                "X-Body-Sha256": bhash,
+            }
+            if raw:
+                headers["Content-Type"] = "application/json; charset=utf-8"
+            url = self.host + path + (("?" + q) if q else "")
+            try:
+                txt = self._http(url, method, raw if raw else None, headers).decode("utf-8", "ignore")
+                last = json.loads(txt)
+                if not isinstance(last, dict):
+                    last = {}
+            except Exception:
+                # ★ 网络抖动/超时：重试一次（原来直接返回空，导致分类页整页空白）
+                if attempt == 0:
+                    Spider._exp = 0.0
+                    continue
+                return dict(cached) if (fb and cached) else (last or {})
+            code = last.get("code")
+            # ★ 限流退避（search 接口限流严格）：提示"频繁"/rate 时睡 1.5s 重试一次
+            msg = str(last.get("msg") or "")
+            if attempt == 0 and ("频繁" in msg or "rate" in msg.lower()):
+                time.sleep(1.5)
+                continue
+            if code in (4600, 4601, 401) and attempt == 0:
+                Spider._exp = 0.0
+                continue
+            if code == 4805 and attempt == 0:
+                # 设备被风控：rotate_device=1 时换 device_id 重新握手
+                if int(getattr(self, "_rotate", 1) or 0):
+                    Spider._dev = secrets.token_hex(16)
+                Spider._exp = 0.0
+                continue
+            data = last.get("data")
+            if isinstance(data, dict) and data.get("enc") == 1 and data.get("payload"):
+                try:
+                    blob = base64.b64decode(data["payload"])
+                    plain = _aes_gcm_decrypt(self._sched, blob[:12], blob[12:])
+                    if plain:
+                        last["data"] = json.loads(plain.decode("utf-8", "ignore"))
+                except Exception:
+                    pass
+            # ★ 解密【之后】再缓存（旧版在解密前做浅拷贝，缓存里永远是密文，兜底无效）；
+            #   只缓存成功响应，限量 128 条按插入顺序淘汰
+            if last.get("code") in (0, 1) and isinstance(last.get("data"), (dict, list)):
+                try:
+                    Spider._last_ok[key] = dict(last)
+                    while len(Spider._last_ok) > 128:
+                        Spider._last_ok.pop(next(iter(Spider._last_ok)))
+                except Exception:
+                    pass
+            return last
+        return dict(cached) if (fb and cached) else (last or {})
+
+    # ---------- 数据映射 ----------
+    @staticmethod
+    def _pic(u):
+        u = (u or "").strip()
+        if u.startswith("//"):
+            u = "https:" + u
+        return u
+
+    def _vod(self, v):
+        # ★ 防御：服务端偶尔在 hits 里塞 null / 非 dict / 缺字段，
+        #   原实现直接 v.get() 会抛 AttributeError ⇒ 整页搜索结果为空
+        if not isinstance(v, dict):
+            return None
+        vid = str(v.get("vod_id") or "").strip()
+        name = (v.get("vod_name") or "").strip()
+        if not vid or not name:
+            return None
+        remarks = (v.get("vod_remarks") or "").strip()
+        if not remarks:
+            bits = [str(x) for x in (v.get("vod_year"), v.get("vod_area")) if x]
+            remarks = "·".join(bits)
+        if not remarks and v.get("vod_score"):
+            remarks = "评分%s" % v.get("vod_score")
+        return {
+            "vod_id": vid,
+            "vod_name": name,
+            "vod_pic": self._pic(v.get("vod_pic")),
+            "vod_remarks": remarks,
+        }
+
+    def _list(self, videos):
+        out = []
+        for v in videos or []:
+            item = self._vod(v)
+            if item:
+                out.append(item)
+        return out
+
+    # ---------- 六方法 ----------
     def homeContent(self, filter):
-        self._ensure_session()
-        if not self._types:
-            self._types = list(KNOWN_TYPES)
-        classes = [{"type_id": str(t), "type_name": n} for t, n in self._types]
-        return {"class": classes, "filters": {}}
+        filters = {}
+        if filter:
+            def opts(pairs):
+                return [{"n": n, "v": v} for v, n in pairs]
+            for c in self.classes:
+                filters[c["type_id"]] = [
+                    {"key": "sort", "name": "排序", "value": opts(self.sort_list)},
+                    {"key": "area", "name": "地区", "value": opts(self.area_list)},
+                    {"key": "year", "name": "年份", "value": opts(self.year_list)},
+                    {"key": "lang", "name": "语言", "value": opts(self.lang_list)},
+                ]
+        return {"class": self.classes, "filters": filters}
 
     def homeVideoContent(self):
         try:
-            return self.categoryContent(self._types[0][0] if self._types else "1", 1, False, {})
+            j = self._api("/api/v1/category/videos", "page=1&page_size=%d&type_id=2" % self.page_size)
+            return {"list": self._list(((j.get("data") or {}).get("videos")) or [])}
         except Exception:
             return {"list": []}
-
-    # ================================================================= 列表
-    def _search(self, wd, page=1, type_id=None):
-        """search 接口限流较严,遇"请求过于频繁"自动退避重试"""
-        params = {"wd": wd, "page": page}
-        if type_id:
-            params["type"] = type_id
-        delays = [0, 2.5, 5, 9, 15]
-        r = {"code": 0}
-        for i, d in enumerate(delays):
-            if d:
-                time.sleep(d)
-            r = self._get("/api/v1/search", params=params)
-            if r.get("code") == 1:
-                break
-            msg = str(r.get("msg") or "")
-            if "频繁" not in msg and "rate" not in msg.lower():
-                break
-        if r.get("code") != 1:
-            return [], 1, 0
-        data = r.get("data") or {}
-        hits = data.get("hits") or []
-        total = int(data.get("total") or 0)
-        pages = int(data.get("total_pages") or 1)
-        return hits, pages, total
-
-    @staticmethod
-    def _item(it):
-        return {
-            "vod_id": str(it.get("vod_id") or ""),
-            "vod_name": str(it.get("vod_name") or ""),
-            "vod_pic": str(it.get("vod_pic") or ""),
-            "vod_remarks": str(it.get("vod_remarks") or ""),
-            "vod_year": str(it.get("vod_year") or ""),
-            "vod_area": str(it.get("vod_area") or ""),
-            "vod_class": str(it.get("vod_class") or ""),
-            "vod_actor": str(it.get("vod_actor") or ""),
-            "vod_director": str(it.get("vod_director") or ""),
-            "vod_content": str(it.get("vod_blurb") or it.get("vod_content") or ""),
-        }
 
     def categoryContent(self, tid, pg, filter, extend):
-        self._ensure_session()
         try:
-            pg = int(pg or 1)
+            pg = max(1, int(pg or 1))
         except Exception:
             pg = 1
-        hits, pages, total = self._search("*", pg, str(tid))
-        lst = [self._item(it) for it in hits]
-        return {"list": lst, "page": pg, "pagecount": pages,
-                "limit": self.cfg.get("page_size", 20), "total": total}
+        query = "type_id=%s&page=%d&page_size=%d" % (quote(str(tid), safe=""), pg, self.page_size)
+        if isinstance(extend, dict):
+            for k in ("sort", "area", "year", "lang", "class"):
+                v = extend.get(k)
+                if v and str(v) != "全部":
+                    query += "&%s=%s" % (k, quote(str(v), safe=""))
+        try:
+            j = self._api("/api/v1/category/videos", query)
+            data = j.get("data") or {}
+            videos = data.get("videos") or []
+            pag = data.get("pagination") or {}
+            total = int(pag.get("total") or 0)
+            pages = int(pag.get("total_pages") or 0)
+            if pages <= 0:
+                pages = pg + 1 if videos else pg
+            return {
+                "list": self._list(videos),
+                "page": pg,
+                "pagecount": pages,
+                "limit": self.page_size,
+                "total": total,
+            }
+        except Exception:
+            return {"list": [], "page": pg, "pagecount": pg, "limit": self.page_size, "total": 0}
+
+    def detailContent(self, ids):
+        try:
+            vid = str(ids[0]).strip() if ids else ""
+            if not vid:
+                return {"list": []}
+            j = self._api("/api/v1/video/detail", "id=" + quote(vid, safe=""))
+            info = ((j.get("data") or {}).get("vod_info")) or {}
+            if not info:
+                return {"list": []}
+            froms, urls = [], []
+            for line in info.get("vod_url_with_player") or []:
+                code = (line.get("code") or "").strip()
+                name = (line.get("name") or "").strip() or code
+                raw = (line.get("url") or "").strip()
+                if not raw:
+                    continue
+                eps, seen = [], set()
+                for seg in raw.split("#"):
+                    seg = seg.strip()
+                    if not seg or "$" not in seg:
+                        continue
+                    ep, token = seg.split("$", 1)
+                    ep, token = ep.strip(), token.strip()
+                    if not ep or not token or token in seen:
+                        continue
+                    seen.add(token)
+                    eps.append("%s$%s|%s" % (ep.replace("$", " "), code, token))
+                if eps:
+                    froms.append(name.replace("$", " ").replace("#", " "))
+                    urls.append("#".join(eps))
+            if not froms:
+                return {"list": []}
+            year = str(info.get("vod_year") or "").strip()[:4]
+            remarks = (info.get("vod_remarks") or "").strip()
+            if not remarks and info.get("vod_score"):
+                remarks = "评分%s" % info.get("vod_score")
+            vod = {
+                "vod_id": str(info.get("vod_id") or vid),
+                "vod_name": (info.get("vod_name") or "").strip(),
+                "vod_pic": self._pic(info.get("vod_pic")),
+                "type_name": (info.get("vod_class") or info.get("type_name") or "").strip(),
+                "vod_year": year,
+                "vod_area": (info.get("vod_area") or "").strip(),
+                "vod_actor": (info.get("vod_actor") or "").strip(),
+                "vod_director": (info.get("vod_director") or "").strip(),
+                "vod_remarks": remarks,
+                "vod_content": (info.get("vod_content") or info.get("vod_blurb") or "").strip(),
+                "vod_play_from": "$$$".join(froms),
+                "vod_play_url": "$$$".join(urls),
+            }
+            return {"list": [vod]}
+        except Exception:
+            return {"list": []}
 
     def searchContent(self, key, quick, pg="1"):
-        self._ensure_session()
+        """搜索。
+
+        ★ 服务端 /api/v1/search 是【宽分词】（搜"庆余年"出 709 条：连"武松斗杀西门庆"
+          "林总的三十年庆"都会命中），且【限流严格】，不接受 match/exact 等精确化参数。
+          ⇒ 完整搜索只做页内相关性重排（片名含关键词的排前），不丢结果；
+            quick=True（联想）只留片名含关键词的，一个都匹配不到时回退原始结果。
+        ★ 同关键词同页 120 秒内直接返回缓存：多源 App 点选源 Tab 会触发重搜，
+          重复请求打到限流严格的服务端 → 空结果 → 列表"秒消失"；缓存直出从根上避开。
+        ★ _api 故障返回 {} 或无命中时，回退缓存的上次结果，而不是返回空列表。
+        """
         try:
-            pg = int(pg or 1)
+            page = max(1, int(pg or 1))
         except Exception:
-            pg = 1
-        hits, pages, total = self._search(str(key), pg)
-        lst = [self._item(it) for it in hits]
-        return {"list": lst, "page": pg, "pagecount": pages, "total": total}
-
-    # ================================================================= 详情
-    def detailContent(self, ids):
-        self._ensure_session()
-        if not ids:
-            return {"list": []}
-        vid = str(ids[0]).split(",")[0]
-        path = "/api/v1/video/detail"
-        r = self._get(path, headers=self._sign_headers(path), params={"id": vid})
-        if r.get("code") != 1 or not isinstance(r.get("data"), dict):
-            return {"list": []}
-        vi = r["data"].get("vod_info") or {}
-
-        play_from, play_url, self._lines = [], [], []
-        self._tkmap = {}
-        for idx, line in enumerate(vi.get("vod_url_with_player") or []):
-            name = str(line.get("name") or "")
-            code = str(line.get("code") or "")
-            eps, tks = [], []
-            for ep_i, seg in enumerate(str(line.get("url") or "").split("#")):
-                if not seg:
-                    continue
-                if "$" in seg:
-                    ep_name, tk = seg.split("$", 1)
-                else:
-                    ep_name, tk = seg, ""
-                if not ep_name:
-                    continue
-                # 播放 id: 线路码|tk票根
-                eps.append(ep_name + "$" + code + "|" + tk)
-                tks.append(tk)
-                self._tkmap[tk] = {"name": name, "code": code, "ep": ep_i}
-            if not eps:
-                continue
-            self._lines.append({"index": idx, "name": name, "code": code, "tks": tks})
-            play_from.append(name or code)
-            play_url.append("#".join(eps))
-
-        if not play_url and vi.get("vod_play_url"):
-            play_from = [vi.get("vod_play_from") or "线路"]
-            play_url = [vi.get("vod_play_url")]
-
-        return {"list": [{
-            "vod_id": vid,
-            "vod_name": str(vi.get("vod_name") or ""),
-            "vod_pic": str(vi.get("vod_pic") or ""),
-            "vod_actor": str(vi.get("vod_actor") or ""),
-            "vod_director": str(vi.get("vod_director") or ""),
-            "vod_year": str(vi.get("vod_year") or ""),
-            "vod_area": str(vi.get("vod_area") or ""),
-            "vod_lang": str(vi.get("vod_lang") or ""),
-            "vod_class": str(vi.get("vod_class") or ""),
-            "vod_state": str(vi.get("vod_state") or ""),
-            "vod_total": str(vi.get("vod_total") or ""),
-            "vod_serial": str(vi.get("vod_serial") or ""),
-            "vod_remarks": str(vi.get("vod_remarks") or ""),
-            "vod_content": str(vi.get("vod_content") or vi.get("vod_blurb") or ""),
-            "vod_play_from": "$$$".join(play_from),
-            "vod_play_url": "$$$".join(play_url),
-        }]}
-
-    # ================================================================= 播放
-    def _decode_ticket(self, ticket):
-        """play_ticket 第一段是 base64url 明文 JSON"""
+            page = 1
+        kw = str(key or "").strip()
+        size = 10 if quick else 20
         try:
-            seg = ticket.split(".")[0]
-            seg += "=" * (-len(seg) % 4)
-            return json.loads(base64.urlsafe_b64decode(seg).decode("utf-8", "replace"))
+            ent = Spider._search_cache.get((kw, bool(quick), page))
+            if ent and time.time() - ent[0] < 120:
+                return dict(ent[1])          # ★ 缓存直出，不触发限流
+            j = self._api("/api/v1/search",
+                          "page=%d&page_size=%d&wd=%s" % (page, size, quote(kw, safe="")))
+            data = j.get("data") or {}
+            if not data:
+                # _api 内部故障（网络/握手失败且该接口无缓存）会返回 {}：
+                # 必须视为失败走缓存兜底，否则空 list 会清空已有结果
+                raise RuntimeError("empty search response")
+            hits = list(data.get("hits") or [])
+            if kw:
+                low = kw.lower()
+                # hits 里可能混入非 dict 脏数据，排序 key 也要防御（否则抛异常直接走兜底）
+                hits.sort(key=lambda h: 0 if isinstance(h, dict)
+                          and low in str(h.get("vod_name") or "").lower() else 1)
+            if quick:
+                # 联想：只留名称里含关键词的；
+                # ★ 但若一个都没有（搜的是演员/类型等片名里没有的词），回退到原始结果，
+                #   否则联想会是空的（回归风险）
+                matched = [h for h in hits if isinstance(h, dict)
+                           and kw.lower() in str(h.get("vod_name") or "").lower()]
+                hits = matched if matched else hits[:size]
+            if kw and not hits:
+                # 成功响应但无命中：回退缓存旧结果，避免"结果秒消失"
+                raise RuntimeError("empty hits")
+            res = {"list": self._list(hits), "page": page,
+                   "limit": int(data.get("limit") or size),
+                   "total": int(data.get("total") or len(hits))}
+            pages = int(data.get("total_pages") or 0)
+            if pages:
+                res["pagecount"] = pages
+            try:
+                cache = Spider._search_cache
+                cache[(kw, bool(quick), page)] = (time.time(), res)
+                if len(cache) > 100:   # 限量：先清过期，再按插入顺序淘汰
+                    now = time.time()
+                    for ck in [k for k, v in cache.items() if now - v[0] > 300]:
+                        cache.pop(ck, None)
+                    while len(cache) > 100:
+                        cache.pop(next(iter(cache)))
+            except Exception:
+                pass
+            return res
         except Exception:
-            return None
+            # ★ 失败时回退到上次成功的结果，而不是返回空列表
+            #   （影视仓拿到空 list 会直接清空搜索结果页 ⇒ "出来下一秒又消失"）
+            cache = getattr(Spider, "_search_cache", {}) or {}
+            ent = cache.get((kw, bool(quick), page))          # 同页优先
+            if not ent:                                        # 退而求其次：同关键词任意页（不分联想/完整搜索）
+                same = [(ts, r) for (k, ts, r) in
+                        ((k, v[0], v[1]) for k, v in cache.items())
+                        if k[0] == kw]
+                if same:
+                    same.sort(key=lambda x: -x[0])
+                    ent = (same[0][0], same[0][1])
+            if ent and time.time() - ent[0] < 300:
+                out = dict(ent[1])
+                out["page"] = page                            # 页码按本次请求修正
+                return out
+            return {"list": [], "page": page, "limit": size}
 
-    def _ticket(self, tk):
-        """tk -> play_ticket"""
-        r = self._post("/api/v1/vod/ticket", {"token": tk},
-                       headers=self._sign_headers("/api/v1/vod/ticket"))
-        if r.get("code") == 1 and isinstance(r.get("data"), dict):
-            return r["data"].get("ticket")
-        return None
-
-    def _resolve(self, tk):
-        """play_ticket -> 真实播放地址"""
-        ticket = self._ticket(tk)
-        if not ticket:
-            return None, "换票失败"
-        pl = self._decode_ticket(ticket)
-        if not pl:
-            return None, "票据解析失败"
-        d = pl.get("data") or {}
-        api = str(d.get("parse_api") or "").replace("\\u00026", "&")
-        du = str(d.get("url") or "")
-        if not api or not du:
-            return None, "无解析配置"
-
-        # ① 服务端本地解析(相对路径)
-        if api.startswith("/"):
-            full = self.base + api + urllib.parse.quote(du, safe="")
-            code, text = self._get_text(full)
-            j = self._try_json(text)
-            if isinstance(j, dict):
-                if j.get("url"):
-                    return j["url"], ""
-                msg = str(j.get("system") or j.get("msg") or "解析失败")
-                return None, msg
-            if code == 200 and text.startswith("http"):
-                return text.strip(), ""
-            return None, "解析失败(%s)" % code
-
-        # ② 外部解析接口
-        if "{md5}" in api:
-            target = api.replace("{md5}", du)
-        elif "url=" in api:
-            target = api + urllib.parse.quote(du, safe="")
-        else:
-            target = api + du
-        code, text = self._get_text(target)
-        j = self._try_json(text)
-        if isinstance(j, dict):
-            if j.get("url"):
-                return j["url"], ""
-            return None, str(j.get("msg") or "外部解析失败")
-        if code == 200 and text.startswith("http"):
-            return text.strip(), ""
-        return None, "外部解析失败(%s)" % code
+    # ---------- 播放 ----------
+    def _ticket(self, token):
+        try:
+            body = json.dumps({"token": token}, separators=(",", ":"))
+            j = self._api("/api/v1/vod/ticket", "", "POST", body)
+            if str(j.get("code")) != "1":
+                return ""
+            return ((j.get("data") or {}).get("ticket")) or ""
+        except Exception:
+            return ""
 
     @staticmethod
-    def _try_json(text):
+    def _b64json(s):
+        raw = s.replace("-", "+").replace("_", "/")
+        raw += "=" * ((4 - len(raw) % 4) % 4)
         try:
-            t = (text or "").strip()
-            if t.startswith("{") or t.startswith("["):
-                return json.loads(t)
+            return json.loads(base64.b64decode(raw).decode("utf-8", "ignore"))
         except Exception:
-            return None
-        return None
+            return {}
 
-    def playerContent(self, flag, id, vipFlags=None):
-        self._ensure_session()
-        if not id:
-            return {"parse": 0, "url": "", "header": {}}
-        code, tk = "", id
-        if "|" in id:
-            code, tk = id.split("|", 1)
-
-        # 1) 优先按当前线路解析
-        url, err = self._resolve(tk)
-
-        # 2) 当前线路失败(付费/失效/超时)→ 自动降级到其它线路的同一集
-        if not url and self.cfg.get("auto_fallback", 1):
-            cur = self._tkmap.get(tk) or {}
-            ep = cur.get("ep", 0)
-            for ln in self._lines:
-                if ln.get("code") == code:
+    def _resolve(self, ticket):
+        """ticket → (真实地址, 解析接口兜底地址)"""
+        data = (self._b64json(ticket.split(".")[0]) or {}).get("data") or {}
+        url = (data.get("url") or "").strip()
+        api = (data.get("parse_api") or "").strip()
+        api = api.replace("\\u00026", "&").replace("\u0002", "").replace("\\u0002", "")
+        if not url:
+            return "", ""
+        cands = []
+        if api:
+            if api.startswith("/"):
+                api = self.host + api
+            if "{md5}" in api:
+                cands.append(api.replace("{md5}", hashlib.md5(url.encode()).hexdigest()))
+                cands.append(api.replace("{md5}", quote(url, safe="")))
+            else:
+                cands.append(api + quote(url, safe=""))
+        for target in cands:
+            for _ in range(2):
+                try:
+                    # 超时 10s（原 25s×2×2 候选的链条太长，是"播放慢"的主因）；
+                    # 带 Referer：部分解析站无 Referer 会拒绝或空转
+                    txt = self._http(target, "GET", None,
+                                     {"User-Agent": UA, "Referer": "https://www.google.com/"},
+                                     timeout=10).decode("utf-8", "ignore").strip()
+                except Exception:
                     continue
-                tks = ln.get("tks") or []
-                if ep >= len(tks):
+                if not txt:
                     continue
-                u2, _e2 = self._resolve(tks[ep])
-                if u2:
-                    url = u2
-                    err = ""
-                    break
+                if txt.startswith("{"):
+                    try:
+                        obj = json.loads(txt)
+                        real = obj.get("url") or (obj.get("data") or {}).get("url") or ""
+                        if isinstance(real, dict):
+                            real = real.get("url") or ""
+                        real = str(real).strip()
+                        if real.startswith("http"):
+                            return real, target
+                    except Exception:
+                        pass
+                elif txt.startswith("http"):
+                    return txt.split("\n")[0].strip(), target
+        return "", cands[0] if cands else ""
 
-        if url:
-            return {"parse": 0, "url": url, "header": {
-                "User-Agent": self.cfg.get("user_agent", "okhttp/3.12.1"),
-                "Referer": "https://www.google.com/",
-            }}
-        return {"parse": 0, "url": "", "header": {}, "msg": err or "播放失败"}
-
-
-if __name__ == "__main__":
-    s = Spider()
-    s.init("")
-    print("name    :", s.getName())
-    print("device  :", s.device_id)
-    print("jwt     :", (s.jwt or "")[:36], "...")
-    print("session :", s.session_id)
-
-    h = s.homeContent(False)
-    print("\n分类    :", [(c["type_id"], c["type_name"]) for c in h.get("class", [])])
-
-    c = s.categoryContent("2", 1, False, {})
-    print("连续剧  :", len(c.get("list", [])), "条 / 共", c.get("total"))
-    if c.get("list"):
-        print("  首条  :", c["list"][0]["vod_name"])
-
-    s2 = s.searchContent("交锋", False)
-    print("搜索交锋:", len(s2.get("list", [])), "条")
-
-    vid = (s2.get("list") or c.get("list") or [{}])[0].get("vod_id")
-    if vid:
-        d = s.detailContent([vid])
-        if d.get("list"):
-            dd = d["list"][0]
-            names = dd["vod_play_from"].split("$$$")
-            eps = dd["vod_play_url"].split("$$$")
-            print("\n详情    :", dd["vod_name"], "| 线路:", names)
-            for i, nm in enumerate(names):
-                ep = eps[i].split("#")[0]
-                p = s.playerContent(nm, ep)
-                u = p.get("url") or ""
-                print("  [%s] → %s" % (nm, (u[:96] + "...") if len(u) > 96 else (u or p.get("msg", ""))))
+    def playerContent(self, flag, id, vipFlags):
+        pid = (id or "").strip()
+        token = pid
+        if "|" in pid:
+            _, token = pid.split("|", 1)
+            token = token.strip()
+        if not token:
+            return {"parse": 1, "url": "", "header": {"User-Agent": UA}}
+        ent = Spider._play_cache.get(token)   # ★ 同一集重播/重试：直接用缓存的真实地址
+        if ent and time.time() - ent[0] < 600 and str(ent[1]).startswith("http"):
+            return {"parse": 0, "url": ent[1], "header": {"User-Agent": UA}}
+        ticket = self._ticket(token)
+        if ticket:
+            real, fallback = self._resolve(ticket)
+            if real.startswith("http"):
+                try:
+                    Spider._play_cache[token] = (time.time(), real, fallback)
+                    while len(Spider._play_cache) > 200:
+                        Spider._play_cache.pop(next(iter(Spider._play_cache)))
+                except Exception:
+                    pass
+                return {"parse": 0, "url": real, "header": {"User-Agent": UA}}
+            if fallback.startswith("http"):
+                return {"parse": 1, "url": fallback, "header": {"User-Agent": UA}}
+        # 取票/解析全失败：不要把 tk:xxx 当 URL 丢给播放器
+        return {"parse": 0, "url": "", "header": {"User-Agent": UA}}
