@@ -29,7 +29,7 @@
  "searchable": 2,"playerType":2,"ext":"./sub/360.js"
 },
 {"key":"qqjs","name":"腾云驾雾(js)","type":3,"api":"./js/QQTV.js"},
-{"key":"小鹿快看","name": "小鹿影視(js)","type": 3,"api":"https://cnb.cool/my-liuyun/TVbox/-/git/raw/main/YS/小鹿.js"},
+{"key":"小鹿快看","name": "小鹿影視(js)","type": 3,"api":"./js/小鹿.js"},
 {"key": "dr南瓜APP","name": "南瓜APP(js)","type": 3, "api": "https://gitee.com/lyun_1_0/tb/raw/master/模块/min.js",
     "ext": {
     "appId": "10003",
