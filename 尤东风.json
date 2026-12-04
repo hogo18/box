@@ -72,6 +72,7 @@
                 "iv": "1583560747143708"
         }
 },
+{ "key":"看剧ai","name":"看剧APP(py)","type":3,"api":"./py/看剧ai.py","searchable":1},
 { "key":"华谊app","name":"华谊APP(py)","type":3,"api":"./py/华谊.py","searchable":1},
 { "key": "天堂","name": "天堂APP(py)","type": 3,"api": "./py/天堂.py","searchable": 1},
 {"key": "DongP","name": "懂片秒播(py)", "type": 3,"api": "./py/懂片.py", "searchable":1},
