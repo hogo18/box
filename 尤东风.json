@@ -122,6 +122,7 @@
              }
 },
 {"key": "AiBot","name": "爱看影视()","type": 3,"api": "csp_Ikanbot","searchable": 1,"quickSearch":1,"changeable":0},
+/*
 {"name": "嗷呜①线影视","key": "AppV7Fz", "type": 3, "api": "csp_AppV7Amns","searchable": 1, "quickSearch": 1,"changeable": 1,
  "jar": "https://file.icve.com.cn/file_doc/305/994/4C4F8A2CE645A5539405DEFE99D17FA3.png",
  "ext": "AppV7Fz"
@@ -137,7 +138,7 @@
 { "name": "嗷呜⑥线影视","key": "AppV7Mtq","type": 3,"api": "csp_AppV7Amns","searchable": 1, "quickSearch": 1,"changeable": 1,
 	 "jar": "https://file.icve.com.cn/file_doc/305/994/4C4F8A2CE645A5539405DEFE99D17FA3.png",
   "ext": "AppV7Mtq"
-},
+},*/
 {"key":"五大平台","name":"五大平台()","type":3,"api":"csp_AppYsV2","searchable":1,"ext": "http://39.105.18.5:5565/api.php/app/"},
 {"key":"紫金影视","name":"紫金影视()","type":3,"api":"csp_AppYsV2","searchable":1,"ext":"http://www.zjcvod.com/api.php/app/"},
 {"key":"红中影视","name": "红中影视(js)","type":3,"api":"./lib/drpy2.min.js",
