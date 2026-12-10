@@ -3,7 +3,7 @@
 "wallpaper":"https://wp.upx8.com/api.php",//
 "warningText": "尤东风友情提示:个人自用接口💠他人请谨慎用之",//
 "sites":[
-{"key":"瓜子py","name":"尤东风自用接口💠他人请谨慎用之","type":3,"api":"./cat/瓜子APP.py","changeable":1,"filterable":1},
+{"key":"看客py","name":"尤东风自用接口💠他人请谨慎用之","type":3,"api":"./py/看客.py"},
 {"key": "荐片app","name": "荐片影視(js)","type": 3,"api": "./sub/荐片.js","类型": "影視"},
 /*{"key":"未来影視","name":"未来4K影視","type":1,"api":"http://110.42.66.100:12678/api.php","searchable":1,"quickSearch":1,
  "playUrl":"json:http://110.42.66.100:5666/api/?key=c31bfd818ac47875ab4922f03834afcc&url="
@@ -75,7 +75,6 @@
 { "key":"华谊app","name":"华谊APP(py)","type":3,"api":"./py/华谊.py","searchable":1},
 { "key": "天堂","name": "天堂APP(py)","type": 3,"api": "./py/天堂.py","searchable": 1},
 {"key": "DongP","name": "懂片秒播(py)", "type": 3,"api": "./py/懂片.py", "searchable":1},
-{ "key":"看客app","name":"看客APP(py)","type":3,"api":"./py/看客.py","searchable":1},
 {"key": "drAPP","name": "河豚APP(py)","type":3,"api": "https://cnb.cool/hogo_box/box/-/git/raw/main/py/河豚.py"},  
 { "key":"MiNOapp","name":"米诺APP(py)","type":3,"api":"./py/MiNO.py","searchable":1},
 { "key":"秒看app","name":"秒看APP(py)","type":3,"api":"./py/秒看4K.py","searchable":1},
