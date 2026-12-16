@@ -639,7 +639,7 @@ class Spider(BaseSpider):
                 "vod_actor": (info.get("vod_actor") or "").strip(),
                 "vod_director": (info.get("vod_director") or "").strip(),
                 "vod_remarks": remarks,
-                "vod_content":'【琉🔹芸❤广告勿信👉剧情】📢'+ (info.get("vod_content") or info.get("vod_blurb") or "").strip(),
+                "vod_content":'尤东风友情提醒🔺勿信广告，避免受骗🔺:'+ (info.get("vod_content") or info.get("vod_blurb") or "").strip(),
                 "vod_play_from": "$$$".join(froms),
                 "vod_play_url": "$$$".join(urls),
             }
