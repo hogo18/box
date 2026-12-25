@@ -8,7 +8,7 @@
     },
     {
         "name": "量子资源",
-        "url": "https://cj.lziapi.com/",
+        "url": "https://lzzyapi.com",
         "parse_url": "",
         "cate_exclude": "电影|连续剧|综艺|动漫|伦理片|体育|爽文短剧",
         "class_name": "",
