@@ -19,14 +19,6 @@
  "ext":"./lib/采集之王.js?type=url&params=./sub/采集静态.json$1$1"
 },
 {"key": "xigua","name":"西瓜视频(js)","type":3,"api": "./js/西瓜.js"},
-{ "key": "js_hulu", "name": "葫芦app(js)","type": 3, "api": "./lib/AppGet.js",
-   "ext": {
-                "host": "http://v12-1-hulucms.nmgzxrl.com",
-                "key": "8R33VQSxzmCaHpEX",
-                "类型": "APP",
-                "api": 2
-          }
-},
 {"key":"SP360","name":"360影视(js)","type":3,"api":"./lib/drpy2.min.js",
  "searchable": 2,"playerType":2,"ext":"./sub/360.js"
 },
