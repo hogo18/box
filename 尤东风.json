@@ -103,6 +103,7 @@
       }
 },
 {"key": "DongP","name": "懂片秒播()", "type": 3,"api": "csp_DongPian", "searchable":1},
+{"key": "看么","name": "看么APP()","type": 3,"api": "csp_KanJuMe","searchable": 1,"quickSearch": 1},
 {"key":"柠檬影视","name":"柠檬影视()","type":3,"api":"csp_Nmvod","playerType":2,
  "jar":"https://ncstatic.clewm.net/rsrc/2025/0915/15/e210975c2c794cbc8bb1839b54ac213e.png",
  "ext":"7lj763gg402i7942503g839jg74h8h88highi40799jh6i6k454419l0l5184k0g549h0kg2i01i838i2h42g891lgg1"
