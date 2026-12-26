@@ -15,9 +15,6 @@
 {"key": "Emby4K","name": "Emby4K免扫(js)","type": 3,"api": "./cat/Em-Easy.js","searchable": 1,"quickSearch":1},
 {"key": "爱看影院","name": "CC影院(js)","type": 3,"api": "./js/C影院.js","searchable": 1,"quickSearch":1},
 {"key": "橘汁APP", "name": "搜剧AI(js)", "type": 3,"api": "./js/搜剧AI.js","searchable": 1},
-{"key":"ikun","name": "采集💠集合(js)","type":3,"api":"./lib/drpy2.min.js","searchable": 1,"quickSearch": 1,
- "ext":"./lib/采集之王.js?type=url&params=./sub/采集静态.json$1$1"
-},
 {"key": "xigua","name":"西瓜视频(js)","type":3,"api": "./js/西瓜.js"},
 {"key":"SP360","name":"360影视(js)","type":3,"api":"./lib/drpy2.min.js",
  "searchable": 2,"playerType":2,"ext":"./sub/360.js"
@@ -73,6 +70,7 @@
 { "key":"MiNOapp","name":"米诺APP(py)","type":3,"api":"./py/MiNO.py","searchable":1},
 { "key":"秒看app","name":"秒看APP(py)","type":3,"api":"./py/秒看4K.py","searchable":1},
 {"key": "咖啡","name": "咖啡4k(py)","type": 3,"api": "./py/咖咖.py"},
+{"key":"ikun","name": "爱看影院(py)","type":3,"api":"./py/ikanpp.py","searchable": 1},
 {"key":"枫叶","name": "凡客影视(py)","type": 3,"api": "./py/凡客.py","searchable": 1,"quickSearch": 1,
  "filterable": 1,"changeable": 1,"playable": 1
 },
