@@ -324,7 +324,7 @@ class Spider(Spider):
             'vod_area': info['area'],
             'vod_actor': info['actor'],
             'vod_director': info['director'],
-            'vod_content': info['content'],
+            'vod_content': '尤东风友情提醒🔺勿信广告，避免受骗🔺:' + info['content'],
             'vod_remarks': '',
             'vod_play_from': '$$$'.join(froms),
             'vod_play_url': '$$$'.join(play_groups),
