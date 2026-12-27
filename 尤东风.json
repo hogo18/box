@@ -21,7 +21,7 @@
 },
 {"key":"qqjs","name":"腾云驾雾(js)","type":3,"api":"./js/QQTV.js"},
 {"key":"小鹿快看","name": "小鹿影視(js)","type": 3,"api":"./js/小鹿.js"},
-{"key": "dr南瓜APP","name": "南瓜APP(js)","type": 3, "api": "/js/南瓜.js"},
+{"key": "dr南瓜APP","name": "南瓜APP(js)","type": 3, "api": "./js/南瓜.js"},
 {"key":"多多视频","name": "多多视频(js)","type":3,"searchable":1,"api":"./cat/dduo.js",
 	"ext": {
         "host": "https://duoduosdf12223234334.top",
