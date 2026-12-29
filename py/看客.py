@@ -355,7 +355,7 @@ class Spider:
                               "vod_pic": i.get("img_url") or "", "vod_remarks": i.get("trunk") or "",
                               "vod_year": str(i.get("pubtime") or "")[:4], "vod_area": U_(i.get("area")),
                               "vod_actor": U_(i.get("actor")), "vod_director": U_(i.get("director")),
-                              "vod_content": '尤东风友情提醒🔺勿信广告，避免受骗🔺:' + i.get("intro") or "",
+                              "vod_content": i.get("intro") or "",
                               "vod_play_from": "$$$".join(froms), "vod_play_url": "$$$".join(urls)}]}
         except Exception:
             return {"list": []}
